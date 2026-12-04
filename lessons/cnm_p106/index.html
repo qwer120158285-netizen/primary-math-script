@@ -1,0 +1,383 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>除数是两位数的除法</title>
+<style>
+  html, body { margin: 0; background: #0f0f0f; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script type="module">
+// 渲染器：完全由时间轴驱动。
+// 这课的图形主体是「竖式」—— 试商、判错、划掉、改写，全部靠事件时间触发。
+import { DUR, SHOTS, SEGMENTS, eventTime } from './timeline.js';
+import { LESSON } from './lesson.js';
+import {
+  lerp, clamp, ease, spring, springTo, shake,
+  stageSize, setupCanvas, camera, loadFonts, mix,
+} from './motion.js';
+
+const { W, H } = stageSize();
+const ctx = setupCanvas(document.getElementById('c'), W, H);
+const U = Math.min(W, H) / 1080;
+
+const OBJ = Object.fromEntries(LESSON.objects.map(o => [o.id, o]));
+const C = {
+  bg: '#F7F3EA',
+  ink: OBJ.ink.color,
+  paper: OBJ.paper.color,
+  dividend: OBJ.dividend.color,
+  divisor: OBJ.divisor.color,
+  quotient: OBJ.quotient.color,
+  tooBig: OBJ.tooBig.color,
+};
+
+const FONT_CN = (w, s) =>
+  `${w} ${s}px "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif`;
+const NUM = (w, s) => `${w} ${s}px "Archivo Black", "Arial Black", "Helvetica Neue", sans-serif`;
+
+const shotOf = (id) => SHOTS.find((s) => s.id === id);
+const s0 = (id) => shotOf(id).t0;
+const T = (action, fallback) => {
+  const t = eventTime(action);
+  return t == null ? fallback : t;
+};
+const easeSince = (t, at, dur) => ease.outCubic(clamp((t - at) / dur));
+
+// ── 版面 ──
+const CX = W / 2;
+const NY = H * 0.30;          // 数字带中心
+const SUBS = H * 0.78;        // 字幕带
+
+function text(str, x, y, size, color, alpha, font) {
+  if (alpha <= 0.004) return;
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, alpha);
+  ctx.font = font || FONT_CN(700, size);
+  ctx.fillStyle = color;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(str, x, y);
+  ctx.restore();
+}
+
+// ── 竖式 ──
+// 按竖式规范排版：除数在左、被除数在右、商在被除数上方对齐个位，
+// 乘积与余数在被除数正下方。所有横向位置都由 measureText 实测宽度推出。
+function vertical(t, o) {
+  const {
+    alpha = 1, cy = NY,
+    trial = null,
+    trialState = 'none',
+    fixedTrial = null,
+    showProduct = false,
+    product = null,
+    productState = 'none',
+    showRemainder = false,
+  } = o;
+  if (alpha <= 0.004) return;
+
+  const s = 130 * U;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.textBaseline = 'middle';
+
+  // 1) 量宽度
+  ctx.font = NUM(900, s);
+  const wDivisor = ctx.measureText('24').width;
+  const wDividend = ctx.measureText('192').width;
+  const wProduct = showProduct && product != null ? ctx.measureText(String(product)).width : 0;
+  const wQuot = ctx.measureText(trial != null ? String(trial) : '9').width;
+
+  // 2) 布局：除数 + 间隔 + 被除数
+  const gap = s * 0.28;
+  const totalW = wDivisor + s * 0.9 + wDividend;
+  const left = CX - totalW / 2;
+
+  const divR = left + wDivisor;                 // 除数右缘
+  const bracketX = divR + s * 0.28;             // 除号竖线
+  const diviL = bracketX + s * 0.22;            // 被除数左缘
+  const diviR = diviL + wDividend;              // 被除数右缘
+  const numY = cy;                              // 被除数基线中心
+
+  // 3) 被除数
+  ctx.font = NUM(900, s);
+  ctx.textAlign = 'left';
+  ctx.fillStyle = C.dividend;
+  ctx.fillText('192', diviL, numY);
+
+  // 4) 除数
+  ctx.fillStyle = C.divisor;
+  ctx.fillText('24', left, numY);
+
+  // 5) 除号
+  ctx.strokeStyle = C.ink;
+  ctx.lineWidth = 6 * U;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(bracketX, numY - s * 0.95);
+  ctx.quadraticCurveTo(bracketX, numY - s * 0.42, bracketX + s * 0.16, numY - s * 0.40);
+  ctx.lineTo(diviR + s * 0.10, numY - s * 0.40);
+  ctx.stroke();
+
+  // 6) 商：右对齐到被除数右缘。调小后旧试商整体淡出，新商直接以正色出现
+  const qY = numY - s * 1.05;
+  if (trial != null) {
+    let qColor = C.quotient;
+    let qAlpha = 1;
+    let strike = 0;
+    if (trialState === 'wrong') qColor = C.tooBig;
+    if (trialState === 'cut') { qColor = C.tooBig; strike = 1; }
+    if (trialState === 'fixed') { qAlpha = 0.16; strike = 1; }
+
+    const qx = diviR - wQuot;
+    ctx.save();
+    ctx.globalAlpha = alpha * qAlpha;
+    ctx.fillStyle = trialState === 'fixed' ? C.ink : qColor;
+    ctx.fillText(String(trial), qx, qY);
+    if (strike > 0) {
+      ctx.strokeStyle = trialState === 'fixed' ? 'rgba(35,32,28,0.28)' : C.tooBig;
+      ctx.lineWidth = 6 * U;
+      ctx.beginPath();
+      ctx.moveTo(qx - s * 0.06, qY + s * 0.20);
+      ctx.lineTo(qx + wQuot + s * 0.06, qY - s * 0.20);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // 7) 调小后的商：写在被除数左侧，与划掉的试商分开
+  if (fixedTrial != null) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = C.quotient;
+    ctx.font = NUM(900, s);
+    const fw = ctx.measureText(String(fixedTrial)).width;
+    ctx.fillText(String(fixedTrial), diviL - fw - s * 0.30, qY);
+    ctx.restore();
+  }
+
+  // 8) 乘积：右对齐到被除数右缘，在被除数下方
+  const pY = numY + s * 1.12;
+  if (showProduct && product != null) {
+    ctx.font = NUM(900, s);
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = productState === 'wrong' ? C.tooBig : C.ink;
+    ctx.fillText(String(product), diviR - wProduct, pY);
+    ctx.restore();
+  }
+
+  // 9) 余数
+  if (showRemainder) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.font = NUM(900, s);
+    ctx.fillStyle = C.quotient;
+    ctx.fillText('0', diviR - ctx.measureText('0').width, pY + s * 0.95);
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+// ── 字幕 ──
+function subtitle(t) {
+  let seg = null;
+  for (const s of SEGMENTS) {
+    if (t >= s.start - 0.15 && t <= s.end + 0.25) { seg = s; break; }
+  }
+  if (!seg) return;
+
+  const fin = easeSince(t, seg.start - 0.15, 0.25);
+  const fout = 1 - easeSince(t, seg.end + 0.05, 0.25);
+  const alpha = Math.min(fin, fout);
+  if (alpha <= 0.004) return;
+
+  const words = seg.words && seg.words.length ? seg.words : [{ text: seg.text, start: seg.start, end: seg.end }];
+  const maxW = W * 0.86;
+  let fs = 52 * U;
+  ctx.font = FONT_CN(700, fs);
+  let widths = words.map((w) => ctx.measureText(w.text).width);
+  let total = widths.reduce((a, b) => a + b, 0);
+  if (total > maxW) {
+    fs *= maxW / total;
+    ctx.font = FONT_CN(700, fs);
+    widths = words.map((w) => ctx.measureText(w.text).width);
+    total = widths.reduce((a, b) => a + b, 0);
+  }
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.font = FONT_CN(700, fs);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  let x = CX - total / 2;
+  const y = SUBS;
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const spoken = t >= w.start;
+    const active = t >= w.start - 0.02 && t < w.end;
+    ctx.fillStyle = active ? C.divisor : (spoken ? C.ink : 'rgba(35,32,28,0.26)');
+    ctx.fillText(w.text, x, y);
+    x += widths[i];
+  }
+  ctx.restore();
+}
+
+// ══════════ 主渲染 ══════════
+window.DUR = DUR;
+window.render = (t) => {
+  ctx.save();
+  ctx.fillStyle = C.bg;
+  ctx.fillRect(0, 0, W, H);
+
+  const E = {
+    moneyIn: T('moneyIn', s0('n01')),
+    perPerson: T('perPerson', s0('n01')),
+    formula: T('formula', s0('n02')),
+    roundHint: T('roundHint', s0('n03')),
+    estimate: T('estimate', s0('n04')),
+    try9: T('try9', s0('n05')),
+    tooBig: T('tooBig', s0('n06')),
+    adjustDown: T('adjustDown', s0('n07')),
+    exact: T('exact', s0('n08')),
+    answer: T('answer', s0('n09')),
+    rule: T('rule', s0('n10')),
+    practice: T('practice', s0('n11')),
+    practiceEstimate: T('practiceEstimate', s0('n12')),
+    practiceAnswer: T('practiceAnswer', s0('n13')),
+  };
+
+  const [sx, sy] = shake(t, [E.tooBig], 10 * U, 0.2);
+  ctx.save();
+  const zoom = springTo(t, [[0, 1.03], [s0('n03'), 1.0], [DUR, 1.04]], { freq: 1.1, damp: 0.92 });
+  camera(ctx, W, H, { x: CX + sx, y: H / 2 + sy, zoom });
+
+  // ── 阶段 A：情境（n01-n02）── 192 元分给每人 24 元
+  if (t < s0('n03')) {
+    const appear = easeSince(t, E.moneyIn, 0.8);
+    // 纸币条
+    ctx.save();
+    ctx.globalAlpha = appear;
+    const bw = W * 0.16, bh = H * 0.10;
+    for (let i = 0; i < 5; i++) {
+      const k = easeSince(t, E.moneyIn + i * 0.09, 0.45);
+      const bx = CX - bw * 2.4 + i * bw * 1.2;
+      const by = NY - bh / 2 - (1 - k) * 60 * U;
+      ctx.globalAlpha = appear * k;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 10 * U);
+      ctx.fillStyle = C.paper;
+      ctx.fill();
+      ctx.strokeStyle = C.dividend;
+      ctx.lineWidth = 3 * U;
+      ctx.stroke();
+      ctx.fillStyle = C.dividend;
+      ctx.font = NUM(900, 34 * U);
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('￥', bx + bw / 2, by + bh / 2);
+    }
+    ctx.restore();
+
+    text('192 元', CX, NY - H * 0.11, 64 * U, C.dividend, appear, NUM(900, 64 * U));
+
+    // 每人 24 元
+    const pk = easeSince(t, E.perPerson, 0.7);
+    text('每人 24 元', CX, NY + H * 0.12, 60 * U, C.divisor, pk);
+
+    // 算式
+    const fk = easeSince(t, E.formula, 0.7);
+    text('192 ÷ 24 = ?', CX, NY + H * 0.20, 72 * U, C.ink, fk, NUM(900, 72 * U));
+  }
+
+  // ── 阶段 B：竖式试商（n03-n09）──
+  else if (t < s0('n10')) {
+    const showVert = easeSince(t, E.roundHint, 0.8);
+    const trial = t >= E.estimate ? 9 : null;
+    let trialState = 'show';
+    if (t >= E.tooBig) trialState = 'wrong';
+    if (t >= E.adjustDown) trialState = 'cut';
+    if (t >= E.exact) trialState = 'fixed';
+
+    const showProduct = t >= E.try9;
+    // 调小后乘积是 8×24=192，与试商过大的 9×24=216 是两次不同的计算
+    let product = t >= E.exact ? 8 * 24 : 9 * 24;
+    let productState = 'none';
+    if (t >= E.tooBig && t < E.exact) productState = 'wrong';
+
+    vertical(t, {
+      alpha: showVert,
+      trial,
+      trialState,
+      fixedTrial: t >= E.exact ? 8 : null,
+      showProduct,
+      product,
+      productState,
+      showRemainder: t >= E.exact,
+    });
+
+    // 试商提示：24 ≈ 20（只在 n03 出现，n04 换成估算式，避免叠字）
+    if (t >= E.roundHint && t < E.estimate) {
+      const hk = easeSince(t, E.roundHint, 0.6);
+      text('24 看作 20', CX, H * 0.62, 56 * U, C.divisor, hk);
+    }
+
+    // 估算：192 里有几个 20
+    if (t >= E.estimate && t < E.try9) {
+      const ek = easeSince(t, E.estimate, 0.6);
+      text('20 × 9 = 180', CX, H * 0.62, 56 * U, C.quotient, ek, NUM(900, 56 * U));
+    }
+  }
+
+  // ── 阶段 C：规律（n10）──
+  else if (t < s0('n11')) {
+    const k = easeSince(t, E.rule, 0.7);
+    text('试商大了 → 调小', CX, NY - H * 0.06, 68 * U, C.tooBig, k);
+    text('试商小了 → 调大', CX, NY + H * 0.06, 68 * U, C.quotient, easeSince(t, E.rule + 0.5, 0.7));
+  }
+
+  // ── 阶段 D：练习（n11-n13）──
+  else {
+    const pk = easeSince(t, E.practice, 0.7);
+    text('288 ÷ 24 = ?', CX, NY - H * 0.02, 76 * U, C.ink, pk, NUM(900, 76 * U));
+
+    // 估算过程：20×10=200，20×11=220（都小于 288），所以试 12
+    if (t >= E.practiceEstimate && t < E.practiceAnswer) {
+      const ek = easeSince(t, E.practiceEstimate, 0.6);
+      text('20 × 10 = 200', CX, NY + H * 0.12, 52 * U, C.quotient, ek, NUM(900, 52 * U));
+      const e2 = easeSince(t, E.practiceEstimate + 0.6, 0.6);
+      text('20 × 11 = 220  还小', CX, NY + H * 0.20, 52 * U, C.quotient, e2, NUM(900, 52 * U));
+    }
+
+    const ak = easeSince(t, E.practiceAnswer, 0.8);
+    if (ak > 0) {
+      const sc = spring(t - E.practiceAnswer, { freq: 2.4, damp: 0.6 });
+      text('= 12', CX, NY + H * 0.14, 96 * U * lerp(0.7, 1, clamp(sc)), C.quotient, ak, NUM(900, 96 * U));
+    }
+  }
+
+  ctx.restore();
+
+  subtitle(t);
+
+  // 进度条
+  const barY = H - H * 0.048;
+  ctx.fillStyle = 'rgba(35,32,28,0.10)';
+  ctx.fillRect(W * 0.12, barY, W * 0.76, 5 * U);
+  ctx.fillStyle = C.divisor;
+  ctx.fillRect(W * 0.12, barY, W * 0.76 * clamp(t / DUR), 5 * U);
+
+  ctx.restore();
+};
+
+await loadFonts([FONT_CN(700, 52 * U), NUM(900, 150 * U)]);
+window.render(0);
+window.READY = true;
+</script>
+</body>
+</html>
