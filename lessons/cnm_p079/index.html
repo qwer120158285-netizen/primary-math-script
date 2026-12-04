@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>认识几分之一</title>
+<style>
+  html, body { margin: 0; background: #0f0f0f; overflow: hidden; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script type="module">
+// 渲染器：完全由时间轴驱动。
+// - 字幕：直接显示口播原文，逐词高亮（词时间来自 edge-tts）
+// - 画面：每个动画都由 timing 里的事件时间触发，不写任何秒数
+import { DUR, SHOTS, EVENTS, SEGMENTS, eventTime } from './timeline.js';
+import { LESSON } from './lesson.js';
+import {
+  seg, lerp, clamp, ease, spring, springTo, shake,
+  stageSize, setupCanvas, camera, loadFonts, mix,
+} from './motion.js';
+
+const { W, H } = stageSize();
+const ctx = setupCanvas(document.getElementById('c'), W, H);
+const U = Math.min(W, H) / 1080;
+
+const OBJ = Object.fromEntries(LESSON.objects.map(o => [o.id, o]));
+const C = {
+  bg: '#F7F3EA', ink: '#23201C',
+  whole: OBJ.whole.color, part: OBJ.part.color, line: OBJ.line.color,
+  den: OBJ.denominator.color, num: OBJ.numerator.color,
+  bad: '#D7263D', good: '#2E9E5B', hl: '#1B1916',
+};
+
+const FONT_CN = (w, s) =>
+  `${w} ${s}px "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif`;
+const FONT_NUM = (w, s) =>
+  `${w} ${s}px "Archivo Black", "Arial Black", "Helvetica Neue", sans-serif`;
+
+// ── 版面 ──
+const CX = W / 2;
+const BAND1 = H * 0.26;
+const BAND2 = H * 0.58;
+const BAND3 = H * 0.80;
+const R = Math.min(W * 0.27, H * 0.155);
+
+// ── 事件时间（缺事件时用句段起点兜底）──
+const T = (action, fallback) => {
+  const t = eventTime(action);
+  return t == null ? fallback : t;
+};
+const shotOf = (id) => SHOTS.find((s) => s.id === id);
+const s0 = (id) => shotOf(id).t0;
+
+const easeSince = (t, at, dur) => ease.outCubic(clamp((t - at) / dur));
+
+function text(str, x, y, size, color, alpha, opt = {}) {
+  if (alpha <= 0.004) return;
+  const { align = 'center', font } = opt;
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, alpha);
+  ctx.font = font || FONT_CN(700, size);
+  ctx.fillStyle = color;
+  ctx.textAlign = align;
+  ctx.textBaseline = 'middle';
+  ctx.fillText(str, x, y);
+  ctx.restore();
+}
+
+const wedge = (cx, cy, r, a0, a1) => {
+  ctx.beginPath(); ctx.moveTo(cx, cy); ctx.arc(cx, cy, r, a0, a1); ctx.closePath();
+};
+
+// ── 月饼 ──
+function mooncake(t, o = {}) {
+  const {
+    alpha = 1, activeIndex = -1, dim = 1, cut = 1, cx = CX, cy = BAND1, r = R,
+    pushAt = null, pushAmt = 20,
+  } = o;
+  if (alpha <= 0.004) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  const S = -Math.PI / 2;
+
+  for (let i = 0; i < 4; i++) {
+    const a0 = S + i * Math.PI / 2, a1 = a0 + Math.PI / 2;
+    const on = i === activeIndex;
+    let ox = 0, oy = 0;
+    if (on && pushAt != null) {
+      const d = springTo(t, [[pushAt, 0], [pushAt + 0.5, pushAmt * U]], { freq: 2.2, damp: 0.6 });
+      const mid = (a0 + a1) / 2; ox = Math.cos(mid) * d; oy = Math.sin(mid) * d;
+    }
+    wedge(cx + ox, cy + oy, r, a0, a1);
+    ctx.fillStyle = on ? C.part : C.whole;
+    ctx.globalAlpha = alpha * (on ? 1 : dim);
+    ctx.fill();
+  }
+
+  for (let i = 0; i < 4; i++) {
+    const a = S + i * Math.PI / 2;
+    const p = clamp((cut - i / 4) * 4);
+    if (p <= 0.004) continue;
+    let ox = 0, oy = 0;
+    if (i === activeIndex && pushAt != null) {
+      const d = springTo(t, [[pushAt, 0], [pushAt + 0.5, pushAmt * U]], { freq: 2.2, damp: 0.6 });
+      const mid = a + Math.PI / 4; ox = Math.cos(mid) * d; oy = Math.sin(mid) * d;
+    }
+    ctx.beginPath();
+    ctx.moveTo(cx + ox, cy + oy);
+    ctx.lineTo(cx + ox + Math.cos(a) * r * p, cy + oy + Math.sin(a) * r * p);
+    ctx.strokeStyle = C.line; ctx.lineWidth = 3.5 * U;
+    ctx.globalAlpha = alpha * 0.85;
+    ctx.stroke();
+  }
+
+  ctx.globalAlpha = alpha * 0.14;
+  ctx.fillStyle = C.line;
+  for (let k = 0; k < 16; k++) {
+    const ang = k * 2.399963, rr = r * 0.78 * Math.sqrt((k + 0.5) / 16);
+    ctx.beginPath(); ctx.arc(cx + Math.cos(ang) * rr, cy + Math.sin(ang) * rr, 3 * U, 0, Math.PI * 2); ctx.fill();
+  }
+
+  ctx.globalAlpha = alpha;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.strokeStyle = C.line; ctx.lineWidth = 4 * U; ctx.stroke();
+  ctx.restore();
+}
+
+// ── 分数 ──
+function fraction(t, o = {}) {
+  const { alpha = 1, lineK = 1, denA = 1, numA = 1, x = CX, y = BAND2, s = 1, dimNum = false, dimDen = false } = o;
+  if (alpha <= 0.004) return;
+  const fs = 175 * U * s;
+  const half = fs * 0.75 * Math.max(lineK, 0.001);
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = C.ink; ctx.lineWidth = 8 * U * s; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x - half, y); ctx.lineTo(x + half, y); ctx.stroke();
+
+  ctx.font = FONT_NUM(900, fs);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.globalAlpha = alpha * numA;
+  ctx.fillStyle = dimNum ? mix(C.num, C.bg, 0.5) : C.num;
+  ctx.fillText('1', x, y - fs * 0.66);
+  ctx.globalAlpha = alpha * denA;
+  ctx.fillStyle = dimDen ? mix(C.den, C.bg, 0.5) : C.den;
+  ctx.fillText('4', x, y + fs * 0.70);
+  ctx.restore();
+}
+
+// ── 字幕：原文 + 逐词高亮 ──
+function subtitle(t) {
+  let seg = null;
+  for (const s of SEGMENTS) {
+    if (t >= s.start - 0.15 && t <= s.end + 0.25) { seg = s; break; }
+  }
+  if (!seg) return;
+
+  const fadeIn = easeSince(t, seg.start - 0.15, 0.25);
+  const fadeOut = 1 - easeSince(t, seg.end + 0.05, 0.25);
+  const alpha = Math.min(fadeIn, fadeOut);
+  if (alpha <= 0.004) return;
+
+  const size = 54 * U;
+  const words = seg.words && seg.words.length ? seg.words : [{ text: seg.text, start: seg.start, end: seg.end }];
+  const maxW = W * 0.84;
+
+  let fs = size;
+  ctx.font = FONT_CN(700, fs);
+  let widths = words.map((w) => ctx.measureText(w.text).width);
+  let total = widths.reduce((a, b) => a + b, 0);
+  if (total > maxW) {
+    fs = size * (maxW / total);
+    ctx.font = FONT_CN(700, fs);
+    widths = words.map((w) => ctx.measureText(w.text).width);
+    total = widths.reduce((a, b) => a + b, 0);
+  }
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.font = FONT_CN(700, fs);
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+
+  let x = CX - total / 2;
+  const y = BAND3 + 40 * U;
+
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const spoken = t >= w.start;
+    const active = t >= w.start - 0.02 && t < w.end;
+    ctx.fillStyle = active ? C.part : (spoken ? C.hl : 'rgba(35,32,28,0.28)');
+    ctx.fillText(w.text, x, y);
+    x += widths[i];
+  }
+  ctx.restore();
+}
+
+// ══════════ 主渲染 ══════════
+window.DUR = DUR;
+window.render = (t) => {
+  ctx.save();
+  ctx.fillStyle = C.bg;
+  ctx.fillRect(0, 0, W, H);
+
+  const CROSS = T('cross', s0('n10'));
+  const [sx, sy] = shake(t, [CROSS], 8 * U, 0.18);
+  ctx.save();
+  const zoom = springTo(t, [[0, 1.03], [s0('n02'), 1.0], [DUR, 1.045]], { freq: 1.1, damp: 0.92 });
+  camera(ctx, W, H, { x: CX + sx, y: H / 2 + sy, zoom });
+
+  const E = {
+    cakeIn: T('cakeIn', s0('n01')),
+    kidsIn: T('kidsIn', s0('n01')),
+    fairHint: T('fairHint', s0('n02')),
+    cut1: T('cut1', s0('n03')),
+    cut2: T('cut2', s0('n04')),
+    cutDone: T('cutDone', s0('n04')),
+    equalFrame: T('equalFrame', s0('n05')),
+    highlight: T('highlight', s0('n06')),
+    fractionIn: T('fractionIn', s0('n07')),
+    denominator: T('denominator', s0('n08')),
+    numerator: T('numerator', s0('n09')),
+    cross: CROSS,
+    compare: T('compare', s0('n11')),
+    outro: T('outro', s0('n12')),
+  };
+
+  // 切割进度：由 cut1 / cut2 两次事件驱动
+  let cut = 0;
+  cut += 0.5 * easeSince(t, E.cut1, 1.2);
+  cut += 0.5 * easeSince(t, E.cut2, 1.2);
+  cut = Math.min(cut, 1);
+
+  const lit = t >= E.highlight;
+  const dimLevel = lit ? lerp(1, 0.28, easeSince(t, E.highlight, 0.8)) : 1;
+  const inWrong = t >= E.cross - 0.1 && t < E.compare;
+
+  // ══ 图形区 ══
+  if (inWrong) {
+    const bad = [-Math.PI / 2, -0.75, 0.35, 2.1, Math.PI * 1.5];
+    ctx.save();
+    for (let i = 0; i < 4; i++) {
+      wedge(CX, BAND1, R, bad[i], bad[i + 1]);
+      ctx.fillStyle = i === 3 ? mix(C.part, C.bg, 0.3) : C.whole;
+      ctx.fill();
+      ctx.strokeStyle = C.line; ctx.lineWidth = 3 * U; ctx.stroke();
+    }
+    ctx.restore();
+    const ck = easeSince(t, E.cross, 0.6);
+    if (ck > 0) {
+      ctx.save();
+      ctx.globalAlpha = ck;
+      ctx.strokeStyle = C.bad; ctx.lineWidth = 14 * U; ctx.lineCap = 'round';
+      const s = R * 0.66 * ck;
+      ctx.beginPath();
+      ctx.moveTo(CX - s, BAND1 - s); ctx.lineTo(CX + s, BAND1 + s);
+      ctx.moveTo(CX + s, BAND1 - s); ctx.lineTo(CX - s, BAND1 + s);
+      ctx.stroke();
+      ctx.restore();
+    }
+  } else if (t >= E.compare) {
+    const r2 = Math.min(W * 0.21, R * 0.82);
+    const LX = CX - W * 0.185, RX = CX + W * 0.185;
+    const k = easeSince(t, E.compare, 0.7);
+
+    ctx.save();
+    ctx.globalAlpha = k;
+    const bad = [-Math.PI / 2, -0.75, 0.35, 2.1, Math.PI * 1.5];
+    for (let i = 0; i < 4; i++) {
+      wedge(LX, BAND1, r2, bad[i], bad[i + 1]);
+      ctx.fillStyle = i === 3 ? mix(C.part, C.bg, 0.3) : C.whole;
+      ctx.fill(); ctx.strokeStyle = C.line; ctx.lineWidth = 2.5 * U; ctx.stroke();
+    }
+    ctx.globalAlpha = k * easeSince(t, E.compare + 0.4, 0.6);
+    ctx.strokeStyle = C.bad; ctx.lineWidth = 10 * U; ctx.lineCap = 'round';
+    const s = r2 * 0.6;
+    ctx.beginPath();
+    ctx.moveTo(LX - s, BAND1 - s); ctx.lineTo(LX + s, BAND1 + s);
+    ctx.moveTo(LX + s, BAND1 - s); ctx.lineTo(LX - s, BAND1 + s);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalAlpha = k;
+    ctx.beginPath(); ctx.arc(RX, BAND1, r2, 0, Math.PI * 2);
+    ctx.fillStyle = C.whole; ctx.fill();
+    ctx.strokeStyle = C.line; ctx.lineWidth = 2.5 * U; ctx.stroke();
+    for (let i = 0; i < 4; i++) {
+      const a = -Math.PI / 2 + i * Math.PI / 2;
+      ctx.beginPath(); ctx.moveTo(RX, BAND1); ctx.lineTo(RX + Math.cos(a) * r2, BAND1 + Math.sin(a) * r2); ctx.stroke();
+    }
+    wedge(RX, BAND1, r2, -Math.PI / 2, 0);
+    ctx.fillStyle = C.part; ctx.fill();
+    ctx.globalAlpha = k * easeSince(t, E.compare + 0.7, 0.6);
+    ctx.strokeStyle = C.good; ctx.lineWidth = 10 * U;
+    ctx.beginPath();
+    ctx.moveTo(RX - r2 * 0.45, BAND1 + r2 * 0.05);
+    ctx.lineTo(RX - r2 * 0.1, BAND1 + r2 * 0.4);
+    ctx.lineTo(RX + r2 * 0.55, BAND1 - r2 * 0.4);
+    ctx.stroke();
+    ctx.restore();
+
+    text('不等分', LX, BAND2 - 20 * U, 46 * U, C.bad, k);
+    text('平均分', RX, BAND2 - 20 * U, 46 * U, C.good, k);
+  } else {
+    const appear = easeSince(t, E.cakeIn, 0.9);
+    const outroMove = t >= E.outro ? easeSince(t, E.outro, 0.7) : 0;
+    const cy = lerp(BAND1, BAND1 - 30 * U, outroMove);
+    const rr = lerp(R, R * 0.72, outroMove);
+
+    if (appear > 0) {
+      mooncake(t, {
+        alpha: appear,
+        cut,
+        activeIndex: lit ? 3 : -1,
+        dim: dimLevel,
+        cy, r: rr,
+        pushAt: lit ? E.highlight : null,
+      });
+    }
+
+    if (t >= E.equalFrame && t < E.highlight) {
+      const fk = easeSince(t, E.equalFrame, 0.8);
+      ctx.save();
+      ctx.globalAlpha = fk * 0.85;
+      ctx.strokeStyle = C.den; ctx.lineWidth = 4 * U;
+      ctx.setLineDash([10 * U, 8 * U]);
+      ctx.beginPath(); ctx.arc(CX, BAND1, R + 16 * U, 0, Math.PI * 2); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    if (t >= E.kidsIn && t < E.cut1 + 0.3) {
+      const ka = 1 - easeSince(t, E.cut1, 0.4);
+      ctx.save();
+      ctx.globalAlpha = ka;
+      for (let i = 0; i < 4; i++) {
+        const ang = -Math.PI / 2 + i * Math.PI / 2 + Math.PI / 4;
+        const sp = easeSince(t, E.kidsIn + i * 0.08, 0.6);
+        const rr2 = lerp(R * 0.4, R * 1.42, sp);
+        ctx.beginPath();
+        ctx.arc(CX + Math.cos(ang) * rr2, BAND1 + Math.sin(ang) * rr2, 22 * U * sp, 0, Math.PI * 2);
+        ctx.fillStyle = C.ink; ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  // ══ 分数区 ══
+  if (t >= E.fractionIn - 0.1 && t < E.compare) {
+    const lineK = easeSince(t, E.fractionIn, 0.7);
+    const denA = easeSince(t, E.fractionIn + 0.3, 0.5);
+    const numA = easeSince(t, E.fractionIn + 1.0, 0.5);
+    const dimNum = t >= E.denominator && t < E.numerator;
+    const dimDen = t >= E.numerator;
+
+    const outroK = t >= E.outro ? easeSince(t, E.outro, 0.7) : 0;
+    fraction(t, {
+      lineK, denA, numA,
+      dimNum, dimDen,
+      y: lerp(BAND2, BAND2 - 10 * U, outroK),
+      s: lerp(1, 0.78, outroK),
+    });
+
+    if (t >= E.denominator && t < E.numerator) {
+      const la = easeSince(t, E.denominator + 0.4, 0.8);
+      ctx.save();
+      ctx.globalAlpha = la * 0.85;
+      ctx.setLineDash([11 * U, 9 * U]);
+      ctx.strokeStyle = C.den; ctx.lineWidth = 3 * U;
+      ctx.beginPath();
+      ctx.moveTo(CX - 80 * U, BAND2 + 128 * U);
+      ctx.quadraticCurveTo(CX - 240 * U, BAND2 - 30 * U, CX - R * 0.82, BAND1 + R * 0.62);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    if (t >= E.numerator) {
+      const na = easeSince(t, E.numerator + 0.4, 0.8);
+      ctx.save();
+      ctx.globalAlpha = na * 0.9;
+      ctx.strokeStyle = C.num; ctx.lineWidth = 3 * U;
+      ctx.beginPath();
+      ctx.moveTo(CX + 80 * U, BAND2 - 128 * U);
+      ctx.quadraticCurveTo(CX + 330 * U, BAND2 - 190 * U, CX + R * 1.06, BAND1 - R * 0.30);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  ctx.restore();
+
+  // ══ 字幕 ══
+  subtitle(t);
+
+  // 进度条
+  const barY = H - H * 0.052;
+  ctx.fillStyle = 'rgba(35,32,28,0.10)';
+  ctx.fillRect(W * 0.12, barY, W * 0.76, 5 * U);
+  ctx.fillStyle = C.part;
+  ctx.fillRect(W * 0.12, barY, W * 0.76 * clamp(t / DUR), 5 * U);
+
+  ctx.restore();
+};
+
+await loadFonts([FONT_CN(700, 54 * U), FONT_NUM(900, 175 * U)]);
+window.render(0);
+window.READY = true;
+</script>
+</body>
+</html>

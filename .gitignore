@@ -14,3 +14,19 @@ Thumbs.db
 *.mov
 *.mp3
 *.wav
+
+# 本地依赖（ffmpeg / Chromium / playwright / edge-tts），约 300 MB
+.deps/
+
+# 视频流水线产物：音频缓存、渲染输出、质检图
+audio/
+out/
+qa/
+
+# 一次性调试脚本
+scratch/
+
+# 依赖与缓存（node_modules 是指向 .deps 的目录联接，必须单独忽略）
+node_modules/
+__pycache__/
+*.pyc
