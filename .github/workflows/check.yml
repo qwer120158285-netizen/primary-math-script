@@ -13,11 +13,11 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: '3.12'
 
       # 只跑语法与一致性检查，不装 ffmpeg / Chromium（那是本地渲染的事）
       - name: 仓库自检
